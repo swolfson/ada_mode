@@ -10,10 +10,16 @@
 
 Parent exit: hold Ctrl+Shift+Alt and press Q.
 Run with --kiosk when there is no window manager (bare X session).
+The display is switched to 1080p while the app runs, because drawing is much
+slower at higher resolutions. Run with --native to leave the resolution alone.
 """
 import colorsys
 import math
+import os
 import random
+import re
+import signal
+import subprocess
 import sys
 import time
 import tkinter as tk
@@ -23,9 +29,10 @@ BG = "#101018"
 FONT_FAMILY = "DejaVu Sans"
 MONO_FAMILY = "DejaVu Sans Mono"
 LETTER_SCALE = 0.60      # big letter size as a fraction of the screen's short side
-POP_FRAMES = 9           # length of the "pop" animation
+POP_FRAMES = 4           # length of the "pop" animation
 FRAME_MS = 16
-MIN_CHANGE_MS = 500      # the picture never changes more often than this
+TARGET_RES = (1920, 1080)  # larger displays are switched to this while running
+MIN_CHANGE_MS = 50       # the picture never changes more often than this
 DEBOUNCE_MS = 30         # a re-press this soon after release is auto-repeat or bounce
 ANIMAL_SECONDS = 4.5     # how long an animal stays up before the last letter returns
 TAB_MAX = 300            # how many characters of history to remember
@@ -215,6 +222,78 @@ def shape_points(kind, cx, cy, r):
     return [(cx, cy - r), (cx + r * 0.7, cy), (cx, cy + r), (cx - r * 0.7, cy)]
 
 
+# --------------------------------------------------------------------------
+# Display resolution. Each function switches a single larger display down to
+# TARGET_RES and returns a function that undoes it, or None if left alone.
+# --------------------------------------------------------------------------
+def is_larger(w, h):
+    return w * h > TARGET_RES[0] * TARGET_RES[1]
+
+
+def lower_resolution_gnome():
+    from gi.repository import Gio, GLib
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def call(method, args=None):
+        name = "org.gnome.Mutter.DisplayConfig"
+        return bus.call_sync(name, "/org/gnome/Mutter/DisplayConfig", name, method,
+                             args, None, Gio.DBusCallFlags.NONE, 5000, None).unpack()
+
+    _, monitors, logical, _ = call("GetCurrentState")
+    if len(monitors) != 1 or len(logical) != 1:
+        return None
+    connector, modes = monitors[0][0][0], monitors[0][1]
+    old_scale, transform = logical[0][2], logical[0][3]
+    current = next(m for m in modes if m[6].get("is-current"))
+    choices = [m for m in modes if (m[1], m[2]) == TARGET_RES]
+    if not is_larger(current[1], current[2]) or not choices:
+        return None
+
+    def apply(mode_id, scale):
+        serial = call("GetCurrentState")[0]
+        # Method 1 = temporary: never written to the saved display settings.
+        call("ApplyMonitorsConfig", GLib.Variant(
+            "(uua(iiduba(ssa{sv}))a{sv})",
+            (serial, 1, [(0, 0, scale, transform, True, [(connector, mode_id, {})])], {})))
+
+    apply(max(choices, key=lambda m: m[3])[0], 1.0)
+    return lambda: apply(current[0], old_scale)
+
+
+def lower_resolution_xrandr():
+    def xrandr(*args):
+        return subprocess.run(["xrandr", *args], check=True, capture_output=True,
+                              text=True, timeout=10).stdout
+
+    out = xrandr()
+    outputs = re.findall(r"^(\S+) connected", out, re.M)
+    current = re.search(r"^\s+((\d+)x(\d+)\S*)\s.*?([\d.]+)\*", out, re.M)
+    target = "%dx%d" % TARGET_RES
+    if (len(outputs) != 1 or not current
+            or not is_larger(int(current[2]), int(current[3]))
+            or not re.search(rf"^\s+{target}\s", out, re.M)):
+        return None
+    xrandr("--output", outputs[0], "--mode", target)
+    return lambda: xrandr("--output", outputs[0], "--mode", current[1], "--rate", current[4])
+
+
+def lower_resolution(kiosk):
+    """Best effort: on any problem the app just runs at the current resolution."""
+    attempts = [] if kiosk else [lower_resolution_gnome]
+    if kiosk or os.environ.get("XDG_SESSION_TYPE") == "x11":
+        attempts.append(lower_resolution_xrandr)
+    for attempt in attempts:
+        try:
+            restore = attempt()
+        except Exception as err:
+            print(f"Couldn't change the resolution: {err}", file=sys.stderr)
+            continue
+        if restore:
+            time.sleep(1)    # let the X server catch up before Tk reads the size
+            return restore
+    return None
+
+
 class App:
     def __init__(self, kiosk=False):
         self.kiosk = kiosk
@@ -236,15 +315,22 @@ class App:
         self.canvas = tk.Canvas(self.root, bg=BG, highlightthickness=0, cursor="none")
         self.canvas.pack(fill="both", expand=True)
 
+        # The typed-letters row has its own canvas on top of the main one, so that
+        # animating the big picture doesn't redraw every letter in the row.
+        self.tab_canvas = tk.Canvas(self.root, bg=BG, highlightthickness=0, cursor="none")
+
         self.root.bind("<KeyPress>", self.on_key)
         self.root.bind("<KeyRelease>", self.on_key_release)
         self.root.bind("<FocusOut>", self.on_focus_out)
         self.canvas.bind("<Button>", self.on_click)
+        self.tab_canvas.bind("<Button>", self.on_click)
         self.root.update_idletasks()
         self.root.focus_force()
         self.canvas.focus_set()
 
         self.tab = []            # [(char, color or None for spaces)]
+        self.tab_dirty = False   # the row changed and needs redrawing
+        self.tab_size = None     # screen size the row was last drawn for
         self.buffer = ""         # recent letters, for animal detection
         self.main = None         # what's drawn big in the middle
         self.last_letter = None  # to restore after an animal
@@ -334,7 +420,8 @@ class App:
         # Full-screen background item: forces a complete repaint every frame,
         # which avoids stale pixels from glyphs that overhang Tk's redraw area.
         c.create_rectangle(0, 0, w, h, fill=BG, outline="")
-        self.draw_tab(w, h)
+        if self.tab_dirty or self.tab_size != (w, h):
+            self.draw_tab(w, h)
         if not self.main:
             return
         kind = self.main[0]
@@ -346,18 +433,24 @@ class App:
             self.draw_animal(w, h, k)
 
     def draw_tab(self, w, h):
+        self.tab_dirty = False
+        self.tab_size = (w, h)
         if not self.tab:
             return
+        c = self.tab_canvas
         px = max(int(min(w, h) * 0.055), 8)
+        strip_h = int(px * 2)
+        c.place(x=0, y=h - strip_h, width=w, height=strip_h)
+        c.delete("all")
         cw = self.mono_width(px)
         max_chars = max(int(w * 0.94 // cw), 1)
         shown = self.tab[-max_chars:]
         x0 = (w - len(shown) * cw) / 2
-        y = h - px * 1.1
+        y = strip_h - px * 1.1
         for i, (ch, color) in enumerate(shown):
             if color is None:
                 continue
-            self.canvas.create_text(
+            c.create_text(
                 x0 + (i + 0.5) * cw, y, text=ch, fill=color,
                 font=(MONO_FAMILY, -px, "bold"))
 
@@ -400,6 +493,7 @@ class App:
     def show_letter(self, ch):
         color = random_color()
         self.tab.append((ch, color))
+        self.tab_dirty = True
         self.main = ("letter", ch, color)
         self.last_letter = self.main
         return color
@@ -447,6 +541,7 @@ class App:
         else:
             if ch == " ":
                 self.tab.append((" ", None))
+                self.tab_dirty = True
             self.show_shape()
 
         del self.tab[:-TAB_MAX]
@@ -465,7 +560,8 @@ class App:
         if not self.try_change():
             return
         self.cancel_timers()
-        self.show_shape(e.x, e.y)
+        # e.x/e.y are relative to whichever canvas was clicked
+        self.show_shape(e.x + e.widget.winfo_x(), e.y + e.widget.winfo_y())
         self.animate()
 
     def run(self):
@@ -473,4 +569,13 @@ class App:
 
 
 if __name__ == "__main__":
-    App(kiosk="--kiosk" in sys.argv).run()
+    kiosk = "--kiosk" in sys.argv
+    # Exit normally when killed, so the resolution still gets restored.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, lambda *_: sys.exit(1))
+    restore = None if "--native" in sys.argv else lower_resolution(kiosk)
+    try:
+        App(kiosk).run()
+    finally:
+        if restore:
+            restore()
