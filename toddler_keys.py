@@ -5,6 +5,8 @@
 * A running tab of everything typed shows small along the bottom.
 * Spell an animal ("dog", "cat", "chicken", ...) -> ASCII art pops up.
 * Anything else (enter, arrows, F-keys, mouse clicks) -> a random colored shape.
+* Holding a key down counts as one press, and the picture changes at most once
+  every MIN_CHANGE_MS; presses that come faster than that are ignored.
 
 Parent exit: hold Ctrl+Shift+Alt and press Q.
 Run with --kiosk when there is no window manager (bare X session).
@@ -13,6 +15,7 @@ import colorsys
 import math
 import random
 import sys
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -22,6 +25,8 @@ MONO_FAMILY = "DejaVu Sans Mono"
 LETTER_SCALE = 0.60      # big letter size as a fraction of the screen's short side
 POP_FRAMES = 9           # length of the "pop" animation
 FRAME_MS = 16
+MIN_CHANGE_MS = 500      # the picture never changes more often than this
+DEBOUNCE_MS = 30         # a re-press this soon after release is auto-repeat or bounce
 ANIMAL_SECONDS = 4.5     # how long an animal stays up before the last letter returns
 TAB_MAX = 300            # how many characters of history to remember
 BUFFER_MAX = 20          # how many recent letters to scan for animal words
@@ -232,6 +237,8 @@ class App:
         self.canvas.pack(fill="both", expand=True)
 
         self.root.bind("<KeyPress>", self.on_key)
+        self.root.bind("<KeyRelease>", self.on_key_release)
+        self.root.bind("<FocusOut>", self.on_focus_out)
         self.canvas.bind("<Button>", self.on_click)
         self.root.update_idletasks()
         self.root.focus_force()
@@ -244,6 +251,9 @@ class App:
         self.anim_id = None
         self.revert_id = None
         self._mono_cache = {}
+        self.held = set()        # keycodes currently down
+        self.released_at = {}    # keycode -> X timestamp (ms) of its last release
+        self.last_change = None  # time.monotonic() of the last picture change
 
         self.render(1.0)
         self.root.after(500, self.ensure_covers_screen)
@@ -295,6 +305,26 @@ class App:
             f = tkfont.Font(root=self.root, family=MONO_FAMILY, size=-px, weight="bold")
             self._mono_cache[px] = f.measure("M")
         return self._mono_cache[px]
+
+    def is_new_press(self, e):
+        """True for a real key press, False for auto-repeat or switch bounce.
+
+        X reports a held key as rapid release/press pairs with (nearly) the same
+        timestamp, or as presses with no release in between; handle both."""
+        released = self.released_at.get(e.keycode)
+        repeat = e.keycode in self.held or (
+            released is not None and 0 <= e.time - released < DEBOUNCE_MS)
+        self.held.add(e.keycode)
+        return not repeat
+
+    def try_change(self):
+        """Claim the right to change the picture; False if it's too soon."""
+        now = time.monotonic()
+        if (self.last_change is not None
+                and (now - self.last_change) * 1000 < MIN_CHANGE_MS):
+            return False
+        self.last_change = now
+        return True
 
     # ---- drawing -------------------------------------------------------
     def render(self, k=1.0):
@@ -385,6 +415,7 @@ class App:
 
     def end_animal(self):
         self.revert_id = None
+        self.last_change = time.monotonic()
         self.main = self.last_letter
         self.render(1.0)
 
@@ -397,6 +428,9 @@ class App:
             return "break"
 
         if e.keysym in MODIFIER_KEYS:
+            return "break"
+
+        if not self.is_new_press(e) or not self.try_change():
             return "break"
 
         self.cancel_timers()
@@ -419,7 +453,17 @@ class App:
         self.animate()
         return "break"
 
+    def on_key_release(self, e):
+        self.held.discard(e.keycode)
+        self.released_at[e.keycode] = e.time
+
+    def on_focus_out(self, e):
+        # Releases that happen while unfocused never reach us.
+        self.held.clear()
+
     def on_click(self, e):
+        if not self.try_change():
+            return
         self.cancel_timers()
         self.show_shape(e.x, e.y)
         self.animate()
